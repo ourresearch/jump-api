@@ -772,26 +772,51 @@ def authorize_institution(auth_institution, required_permission):
     return auth_user.has_permission(auth_institution.id, required_permission)
 
 
-def get_saved_scenario(scenario_id, test_mode=False, required_permission=None):
+def authorize_scenario(scenario_id, required_permission):
+    # Every /scenario/<scenario_id> route calls this, directly or through get_saved_scenario,
+    # before it reads or writes anything: the caller needs required_permission on the
+    # institution that owns the scenario's package (or on that package's consortium).
+    # Consortium scenarios live in jump_package_scenario too, so this also covers the
+    # consortium branches. It doesn't build the live scenario, so it's cheap.
     my_saved_scenario = SavedScenario.query.get(scenario_id)
 
-    if not my_saved_scenario:
+    if not my_saved_scenario or not my_saved_scenario.package:
         abort_json(404, "Scenario {} not found.".format(scenario_id))
 
-    if required_permission:
-        if my_saved_scenario.package.institution_id:
-            authenticate_for_package(my_saved_scenario.package.package_id, required_permission)
-        else:
-            abort_json(
-                400,
-                "Scenario package {} has no institution_id. Can't decide how to authenticate.".format(
-                    my_saved_scenario.package.package_id
-                )
+    if my_saved_scenario.package.institution_id:
+        authenticate_for_package(my_saved_scenario.package.package_id, required_permission)
+    else:
+        abort_json(
+            400,
+            "Scenario package {} has no institution_id. Can't decide how to authenticate.".format(
+                my_saved_scenario.package.package_id
             )
-
-    my_saved_scenario.set_live_scenario(None)
+        )
 
     return my_saved_scenario
+
+
+def get_saved_scenario(scenario_id, required_permission):
+    # required_permission has no default on purpose: a route can't read a scenario unchecked.
+    my_saved_scenario = authorize_scenario(scenario_id, required_permission)
+    my_saved_scenario.set_live_scenario(None)
+    return my_saved_scenario
+
+
+def check_member_package_ids(scenario_id):
+    # A consortium scenario's posted member list may name only that consortium's own member
+    # packages; any other id would read or overwrite another institution's data.
+    if scenario_id not in [d["scenario_id"] for d in get_consortium_ids()]:
+        abort_json(404, "not a consortium scenario_id")
+    member_package_ids = (request.get_json(silent=True) or {}).get("member_institutions")
+    if not isinstance(member_package_ids, list):
+        abort_json(400, "member_institutions must be a list of package ids.")
+    allowed = set(Consortium(scenario_id).all_member_package_ids)
+    if any(package_id not in allowed for package_id in member_package_ids):
+        abort_json(400, "member_institutions may only list this consortium's member packages.")
+
+
+UPLOAD_FILE_TYPES = "counter|counter-trj2|counter-trj3|counter-trj4|counter-jr1|price|perpetual-access|filter|core-journals"
 
 
 @app.route("/account", methods=["GET"])
@@ -1116,6 +1141,7 @@ def jump_journal_filter(package_id):
 @app.route("/publisher/<package_id>/excluded", methods=["GET"])
 @jwt_required()
 def jump_excluded_titles(package_id):
+    authenticate_for_package(package_id, Permission.view())
     from excluded_titles import ExcludedTitles
     x = ExcludedTitles(package_id = package_id)
     x.fetch_or_make_temp_scenario()
@@ -1201,16 +1227,18 @@ def scenario_id_post(scenario_id):
 @app.route("/scenario/<scenario_id>/notifications/done-editing", methods=["POST"])
 @jwt_required()
 def subscriptions_notifications_done_editing_post(scenario_id):
+    authorize_scenario(scenario_id, Permission.modify())
+
     with get_db_cursor() as cursor:
         command = "update jump_consortium_feedback_requests set return_date=sysdate where member_scenario_id=%s"
         cursor.execute(command, (scenario_id,))
 
-    institution_name = get_sql_answer(db, """select distinct jump_institution.display_name 
+    institution_name = get_sql_answer(db, """select distinct jump_institution.display_name
             from jump_package_scenario
             join jump_account_package on jump_package_scenario.package_id=jump_account_package.package_id
             join jump_institution on jump_institution.id=jump_account_package.institution_id
-             where jump_package_scenario.scenario_id='{}' 
-            """.format(scenario_id))
+             where jump_package_scenario.scenario_id=:scenario_id
+            """, {"scenario_id": scenario_id})
 
     # by default send email to consortium test email. if JISC, send to Mafalda
     email_for_notification = "scott+consortiumtest@ourresearch.org"
@@ -1250,6 +1278,8 @@ def subscriptions_scenario_id_post(scenario_id):
 @app.route("/scenario/<scenario_id>/member-institutions", methods=["POST"])
 @jwt_required()
 def member_institutions_scenario_id_post(scenario_id):
+    authorize_scenario(scenario_id, Permission.modify())
+    check_member_package_ids(scenario_id)
     my_timing = TimingMessages()
     print("request.get_json()", request.get_json())
     post_member_institutions_included_guts(scenario_id)
@@ -1264,6 +1294,8 @@ def member_institutions_scenario_id_post(scenario_id):
 @app.route("/scenario/<scenario_id>/member-institutions/consortial-scenarios", methods=["POST"])
 @jwt_required()
 def member_institutions_consortial_scenarios_scenario_id_post(scenario_id):
+    authorize_scenario(scenario_id, Permission.modify())
+    check_member_package_ids(scenario_id)
     my_timing = TimingMessages()
     print("request.get_json()", request.get_json())
     post_feedback_on_member_institutions_included_guts(scenario_id)
@@ -1304,7 +1336,7 @@ def member_institutions_consortial_scenarios_scenario_id_post(scenario_id):
 @jwt_required()
 def scenario_id_summary_get(scenario_id):
     my_timing = TimingMessages()
-    my_saved_scenario = get_saved_scenario(scenario_id)
+    my_saved_scenario = get_saved_scenario(scenario_id, required_permission=Permission.view())
     my_timing.log_timing("after setting live scenario")
     my_timing.log_timing("after to_dict()")
     return jsonify_fast_no_sort(my_saved_scenario.live_scenario.to_dict_summary())
@@ -1314,6 +1346,7 @@ def scenario_id_summary_get(scenario_id):
 def scenario_id_journals_get(scenario_id):
     consortium_ids = get_consortium_ids()
     if scenario_id in [d["scenario_id"] for d in consortium_ids]:
+        authorize_scenario(scenario_id, Permission.view())
         my_consortium = Consortium(scenario_id)
         my_saved_scenario_dict = my_consortium.to_dict_journals()
     else:
@@ -1330,6 +1363,7 @@ def scenario_member_institutions_get(scenario_id):
     consortium_ids = get_consortium_ids()
     for row in consortium_ids:
         if scenario_id == row["scenario_id"]:
+            authorize_scenario(scenario_id, Permission.view())
             my_consortia = Consortium(scenario_id)
             return jsonify_fast_no_sort({"institutions": my_consortia.to_dict_institutions()})
     return abort_json(404, "not a consortium scenario_id")
@@ -1341,6 +1375,7 @@ def package_member_institutions_get(package_id):
     consortium_ids = get_consortium_ids()
     for row in consortium_ids:
         if package_id == row["package_id"]:
+            authenticate_for_package(package_id, Permission.view())
             my_consortia = Consortium(scenario_id=None, package_id=package_id)
             return jsonify_fast_no_sort({"institutions": my_consortia.to_dict_institutions()})
     return abort_json(404, "not a consortium package_id")
@@ -1352,7 +1387,7 @@ def check_authorized():
 @app.route("/scenario/<scenario_id>/details", methods=["GET"])
 @jwt_required()
 def scenario_id_details_get(scenario_id):
-    my_saved_scenario = get_saved_scenario(scenario_id)
+    my_saved_scenario = get_saved_scenario(scenario_id, required_permission=Permission.view())
     return jsonify_fast_no_sort(my_saved_scenario.live_scenario.to_dict_details())
 
 
@@ -1432,6 +1467,7 @@ def scenario_id_export_subscriptions_txt_get(scenario_id):
 
     consortium_ids = get_consortium_ids()
     if scenario_id in [d["scenario_id"] for d in consortium_ids]:
+        authorize_scenario(scenario_id, Permission.view())
         my_consortium = Consortium(scenario_id)
         table_dicts = my_consortium.to_dict_journals()["journals"]
     else:
@@ -1449,6 +1485,8 @@ def scenario_id_export_subscriptions_txt_get(scenario_id):
 @app.route("/scenario/<scenario_id>/member-institutions/consortial-scenarios.csv", methods=["POST"])
 @jwt_required()
 def scenario_id_member_institutions_export_csv_get(scenario_id):
+    authorize_scenario(scenario_id, Permission.view())
+
     request_args = request.args
     if request.is_json:
         request_args = request.json
@@ -1465,7 +1503,12 @@ def scenario_id_member_institutions_export_csv_get(scenario_id):
 
     if not user.email:
         return abort_json(404, "User has no email address.")
-    
+
+    # the download link goes only to the signed-in user (staff with the secret may pick anyone)
+    auth_user = authenticated_user()
+    if not is_authorized_superuser() and (not auth_user or auth_user.id != user.id):
+        return abort_json(403, "This export can only be emailed to your own account.")
+
     my_consortium = Consortium(scenario_id)
     table_dicts = my_consortium.to_dict_journals_list_by_institution()
     file_name = export_write(table_dicts, is_main_export=False)
@@ -1498,6 +1541,7 @@ def scenario_id_member_institutions_export_csv_get(scenario_id):
 @app.route("/scenario/<scenario_id>/member-institutions/consortial-scenarios", methods=["GET"])
 @jwt_required()
 def scenario_id_member_institutions_export_text_get(scenario_id):
+    authorize_scenario(scenario_id, Permission.view())
     my_consortium = Consortium(scenario_id)
     table_dicts = my_consortium.to_dict_journals_list_by_institution()
     contents = export_get(table_dicts, is_main_export=False)
@@ -1510,6 +1554,7 @@ def scenario_id_export_csv_get(scenario_id):
 
     consortium_ids = get_consortium_ids()
     if scenario_id in [d["scenario_id"] for d in consortium_ids]:
+        authorize_scenario(scenario_id, Permission.view())
         my_consortium = Consortium(scenario_id)
         table_dicts = my_consortium.to_dict_journals()["journals"]
     else:
@@ -1525,6 +1570,7 @@ def scenario_id_export_csv_get(scenario_id):
 def scenario_id_export_get(scenario_id):
     consortium_ids = get_consortium_ids()
     if scenario_id in [d["scenario_id"] for d in consortium_ids]:
+        authorize_scenario(scenario_id, Permission.view())
         my_consortium = Consortium(scenario_id)
         table_dicts = my_consortium.to_dict_journals()["journals"]
     else:
@@ -1538,7 +1584,10 @@ def scenario_id_export_get(scenario_id):
 @app.route("/package/<package_id>/scenario", methods=["POST"])
 @jwt_required()
 def scenario_post(package_id):
-    new_scenario_id = request.json.get("id", shortuuid.uuid()[0:8])
+    authenticate_for_package(package_id, Permission.modify())
+
+    # new scenario ids are always ours: a client-chosen id could reuse another scenario's rows
+    new_scenario_id = shortuuid.uuid()[0:8]
     new_scenario_name = request.json.get("name", "New Scenario")
     new_scenario_name = new_scenario_name.replace('"', "'")
     new_scenario_name = new_scenario_name.replace('&', ' ')
@@ -1591,7 +1640,7 @@ def scenario_post(package_id):
 def publisher_scenario_post(publisher_id):
     authenticate_for_package(publisher_id, Permission.modify())
 
-    new_scenario_id = request.json.get("id", "scenario-{}".format(shortuuid.uuid()[0:12]))
+    new_scenario_id = "scenario-{}".format(shortuuid.uuid()[0:12])
     new_scenario_name = request.json.get("name", "New Scenario")
     new_scenario_name = new_scenario_name.replace('"', "'")
     new_scenario_name = new_scenario_name.replace('&', ' ')
@@ -1772,7 +1821,10 @@ def sign_s3(package_id):
     authenticate_for_package(package_id, Permission.modify())
 
     upload_bucket = "unsub-file-uploads-preprocess-testing" if os.getenv("TESTING_DB") else "unsub-file-uploads-preprocess"
-    file_name = request.args.get("filename")
+    file_name = request.args.get("filename") or ""
+    # parse_uploads takes the package id from this key, so it must be this package's
+    if not re.match(r"^{}_({})\.(csv|xls|xlsx|txt)$".format(re.escape(package_id), UPLOAD_FILE_TYPES), file_name):
+        abort_json(400, "filename must be <package_id>_<file type>.<csv|xls|xlsx|txt> for this package.")
 
     presigned_post = s3_client.generate_presigned_post(
         Bucket = upload_bucket,
@@ -1898,28 +1950,30 @@ def user_delete_one(email=None, id=None, inst=None, perm_only=False):
     if inst:
         query_backup = """
             insert into jump_user_institution_permission_saved
-            (select * from jump_user_institution_permission where user_id = '{}' and institution_id = '{}')
-        """.format(user.id, inst)
+            (select * from jump_user_institution_permission where user_id = %s and institution_id = %s)
+        """
+        params = (user.id, inst)
     else:    
         query_backup = """
-            insert into jump_user_institution_permission_saved (select * from jump_user_institution_permission where user_id = '{}')
-        """.format(user.id)
+            insert into jump_user_institution_permission_saved (select * from jump_user_institution_permission where user_id = %s)
+        """
+        params = (user.id,)
     
     with get_db_cursor() as cursor:
-        cursor.execute(query_backup)
+        cursor.execute(query_backup, params)
 
     if inst:
-        query = "delete from jump_user_institution_permission where user_id = '{}' and institution_id = '{}';".format(user.id, inst)
+        query = "delete from jump_user_institution_permission where user_id = %s and institution_id = %s;"
     else:    
-        query = "delete from jump_user_institution_permission where user_id = '{}';".format(user.id)
+        query = "delete from jump_user_institution_permission where user_id = %s;"
     
     with get_db_cursor() as cursor:
-        cursor.execute(query)
+        cursor.execute(query, params)
     
     if not perm_only:
-        query = "delete from jump_user where id = '{}';".format(user.id)
+        query = "delete from jump_user where id = %s;"
         with get_db_cursor() as cursor:
-            cursor.execute(query)
+            cursor.execute(query, (user.id,))
 
     db.session.commit()
 

@@ -592,8 +592,8 @@ class Scenario(object):
 
 @cache
 def get_parent_consortium_package_id(package_id):
-    q = """select consortium_package_id from jump_account_package where package_id = '{}'""".format(package_id)
-    return get_sql_answer(db, q)
+    q = """select consortium_package_id from jump_account_package where package_id = :package_id"""
+    return get_sql_answer(db, q, {"package_id": package_id})
 
 @cache
 def get_consortium_package_ids(package_id):

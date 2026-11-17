@@ -597,20 +597,21 @@ def run_sql(db, q):
     finally:
         con.close()
 
-def get_sql_answer(db, q):
-    row = db.engine.execute(sql.text(q)).first()
+# Pass values through params and name them in q as :name; never format them into q.
+def get_sql_answer(db, q, params=None):
+    row = db.engine.execute(sql.text(q), params or {}).first()
     if row:
         return row[0]
     return None
 
-def get_sql_answers(db, q):
-    rows = db.engine.execute(sql.text(q)).fetchall()
+def get_sql_answers(db, q, params=None):
+    rows = db.engine.execute(sql.text(q), params or {}).fetchall()
     if not rows:
         return []
     return [row[0] for row in rows if row]
 
-def get_sql_rows(db, q):
-    rows = db.engine.execute(sql.text(q)).fetchall()
+def get_sql_rows(db, q, params=None):
+    rows = db.engine.execute(sql.text(q), params or {}).fetchall()
     if not rows:
         return []
     return rows
