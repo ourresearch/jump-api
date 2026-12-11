@@ -199,6 +199,7 @@ def add_user(user_name, email, institution = None, permissions = None, password 
 	else:
 		my_user = User()
 		my_user.email = email
+		# no password = the hash of "", which can never sign in: the person sets one with "Forgot password?"
 		my_user.password_hash = generate_password_hash(password or "")
 
 	my_user.display_name = user_name

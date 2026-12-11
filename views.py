@@ -19,6 +19,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
+import hashlib
 import os
 import sys
 import simplejson as json
@@ -139,7 +140,11 @@ def require_admin_user():
     # Every ADMIN_USERS address must already have an account, or /user/demo could register it.
     admin_emails = {e.strip().lower() for e in (os.getenv("ADMIN_USERS") or "").split(",") if e.strip()}
     auth_user = authenticated_user()
-    if not auth_user or not auth_user.email or auth_user.email.strip().lower() not in admin_emails:
+    # Compare the stored address exactly (lowercase ASCII only): with strip() or Unicode case folding a new
+    # account named " staff@..." or with a look-alike letter would pass here, while lookup_user (which
+    # matches lower(email) exactly) let it register as a different account.
+    user_email = auth_user.email if auth_user else None
+    if not user_email or not user_email.isascii() or user_email.lower() not in admin_emails:
         abort_json(403, "Not authorized")
     return auth_user
 
@@ -252,13 +257,49 @@ def login():
     return user_login()
 
 
+def password_is_usable(password):
+    # PBKDF2's HMAC pads a short key with zero bytes, so "\x00" (up to 64 of them) hashes like "":
+    # refuse NUL as well as the empty string.
+    return isinstance(password, str) and password != "" and "\x00" not in password
+
+
+def is_demo_institution_outsider(institution_id, user):
+    institution = Institution.query.get(institution_id)
+    return bool(institution and institution.is_demo_institution
+                and institution_id not in user.to_dict_permissions())
+
+
+# Tokens never expire, and until 2026-12-11 an account with no password could be signed into by anyone
+# with just its email. Tokens from before the fix (no AUTH_VERSION in the identity) are refused for the
+# accounts that had no password then; their owners sign in again after setting a password
+# ("Forgot password?"). Tokens issued since carry AUTH_VERSION.
+AUTH_VERSION = 2
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "no_password_accounts_2026_12_11.txt")) as f:
+    NO_PASSWORD_ACCOUNT_HASHES = frozenset(line.strip() for line in f if line.strip() and not line.startswith("#"))
+
+
+def account_hash(user_id):
+    return hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
+
+
+@jwt.token_in_blocklist_loader
+def token_is_revoked(jwt_header, jwt_payload):
+    identity = jwt_payload.get(app.config.get("JWT_IDENTITY_CLAIM", "sub"))
+    if not isinstance(identity, dict) or not isinstance(identity.get("user_id"), str):
+        return True
+    if identity.get("auth_v") == AUTH_VERSION:
+        return False
+    return account_hash(identity["user_id"]) in NO_PASSWORD_ACCOUNT_HASHES
+
+
 def make_identity_dict(user):
     # Identity can be any data that is json serializable.  Include timestamp so is unique for each demo start.
     return {
         "user_id": user.id,
         "login_uuid": shortuuid.uuid()[0:10],
         "created": datetime.datetime.utcnow().isoformat(),
-        "is_demo_user": user.is_demo_user
+        "is_demo_user": user.is_demo_user,
+        "auth_v": AUTH_VERSION,
     }
 
 
@@ -287,6 +328,11 @@ def user_login():
     if not login_user:
         return abort_json(404, "User does not exist.")
 
+    # Accounts made without a password store the hash of "", so an empty password must never sign in:
+    # it would let anyone who knows the email into the account. Those accounts set a password with
+    # /password/request-reset ("Forgot password?").
+    if not password_is_usable(password):
+        return abort_json(403, "Bad password.")
     if not check_password_hash(login_user.password_hash, password) and os.getenv("JWT_SECRET_KEY") != password:
         return abort_json(403, "Bad password.")
 
@@ -322,13 +368,16 @@ def register_demo_user():
     existing_user = lookup_user(email=email, username=username)
 
     if existing_user:
-        if check_password_hash(existing_user.password_hash, password):
+        if password_is_usable(password) and check_password_hash(existing_user.password_hash, password):
             return user_login()
         else:
             if lookup_user(email=email):
                 return abort_json(409, "A user with email {} already exists.".format(email))
             else:
                 return abort_json(409, "A user with username {} already exists.".format(username))
+
+    if not password_is_usable(password):
+        password = default_password()
 
     demo_user = User()
     demo_user.username = username
@@ -425,12 +474,51 @@ def register_new_user():
     new_email = request.json.get("email", None)
     new_username = request.json.get("username", None)
     display_name = request.json.get("name", "Anonymous User")
-    password = request.json.get("password", default_password())
+    password = request.json.get("password", None)
+    if not password_is_usable(password):
+        password = default_password()
 
     if not new_email:
         return abort_json(400, "Email parameter is required.")
 
+    if not isinstance(new_email, str):
+        return abort_json(400, "Email must be a string.")
+
+    # Parse and check the whole request before looking anyone up or writing anything.
+    permission_requests = request.json.get("user_permissions") or []
+    if not isinstance(permission_requests, list):
+        return abort_json(400, "user_permissions must be a list.")
+    permissions_by_institution = defaultdict(set)
+    for permission_request in permission_requests:
+        if not isinstance(permission_request, dict) or not isinstance(permission_request.get("institution_id"), str) \
+                or not isinstance(permission_request.get("permissions"), list):
+            return abort_json(400, "Each user_permissions entry needs an institution_id and a list of permissions.")
+        for permission_name in permission_request["permissions"]:
+            if not isinstance(permission_name, str) or not Permission.get(permission_name):
+                return abort_json(400, "Unknown permission: {}.".format(permission_name))
+            permissions_by_institution[permission_request["institution_id"]].add(permission_name)
+
+    # At least one institution, and the caller's Admin permission on every one. With none, this route used
+    # to return any account's profile, or make an account and email it, for any token holder.
+    if not permissions_by_institution:
+        return abort_json(403, "Not authorized.")
+    for institution_id in permissions_by_institution:
+        if not auth_user.has_permission(institution_id, Permission.admin()):
+            return abort_json(403, "Not authorized to create users for institution {}".format(institution_id))
+
     req_user = lookup_user(email=new_email, username=new_username)
+
+    # A username match whose email differs is someone else's account, not the one asked for.
+    if req_user and (req_user.email or "").lower() != new_email.lower():
+        return abort_json(409, "A user with username {} already exists.".format(new_username))
+
+    for institution_id, permission_names in permissions_by_institution.items():
+        if req_user and req_user.id == auth_user.id and Permission.admin().name not in permission_names:
+            return abort_json(400, "Cannot revoke own admin permission.")
+        # A demo institution is anyone's (POST /user/demo makes one): it can't pull in an existing account
+        # that isn't already a member.
+        if req_user and req_user.id != auth_user.id and is_demo_institution_outsider(institution_id, req_user):
+            return abort_json(403, "Can't add an existing account to a demo institution.")
 
     new_user_created = False
 
@@ -444,14 +532,6 @@ def register_new_user():
         req_user.is_demo_user = auth_user.is_demo_user
 
         db.session.add(req_user)
-
-    permissions_by_institution = defaultdict(set)
-    for permission_request in request.json.get("user_permissions", []):
-        try:
-            for permission_name in permission_request["permissions"]:
-                permissions_by_institution[permission_request["institution_id"]].add(permission_name)
-        except KeyError as e:
-            return abort_json(400, "Missing key in user_permissions object: {}".format(str(e)))
 
     safe_commit(db)
 
@@ -505,7 +585,10 @@ def register_new_user():
     else:
         notify_changed_permissions(req_user, auth_user, old_permissions, new_permissions)
 
-    return jsonify_fast_no_sort(req_user.to_dict())
+    if new_user_created or req_user.id == auth_user.id:
+        return jsonify_fast_no_sort(req_user.to_dict())
+    # someone else's account: only what this admin may see
+    return jsonify_fast_no_sort(req_user.to_dict_for_institutions(set(permissions_by_institution)))
 
 
 @app.route("/user/me", methods=["POST", "GET"])
@@ -537,7 +620,10 @@ def my_user_info():
         if "name" in request.json:
             login_user.display_name = request.json["name"]
         if "password" in request.json:
-            login_user.password_hash = generate_password_hash(request.json["password"] or "")
+            new_password = request.json["password"]
+            if not password_is_usable(new_password):
+                return abort_json(400, "Password can't be empty or contain NUL characters.")
+            login_user.password_hash = generate_password_hash(new_password)
 
         db.session.merge(login_user)
         safe_commit(db)
@@ -591,14 +677,20 @@ def user_permissions():
     elif isinstance(institution_id, list):
         institution_id = institution_id[0]
 
-    query_user = lookup_user(user_id=user_id, email=email, username=username)
-
-    if not query_user:
-        return abort_json(404, "User does not exist.")
+    if request.method != "POST":
+        # GET (and Flask's automatic HEAD): only the user themselves or an admin of that institution,
+        # checked before the lookup so the answer doesn't say which accounts exist
+        auth_user = authenticated_user()
+        if not auth_user:
+            return abort_json(401, "Must be logged in.")
+        if not auth_user.has_permission(institution_id, Permission.admin()):
+            asks_for_self = (user_id is None or user_id == auth_user.id) \
+                and (email is None or (isinstance(email, str) and email.lower() == (auth_user.email or "").lower())) \
+                and (username is None or username == auth_user.username)
+            if not asks_for_self:
+                return abort_json(403, "Must have Admin permission to read user permissions.")
 
     if request.method == "POST":
-        old_permissions = query_user.to_dict_permissions()
-
         auth_user = authenticated_user()
         if not auth_user:
             return abort_json(401, "Must be logged in.")
@@ -609,6 +701,14 @@ def user_permissions():
 
         if not auth_user.has_permission(institution_id, Permission.admin()):
             return abort_json(403, "Must have Admin permission to modify user permissions.")
+
+    query_user = lookup_user(user_id=user_id, email=email, username=username)
+
+    if not query_user:
+        return abort_json(404, "User does not exist.")
+
+    if request.method == "POST":
+        old_permissions = query_user.to_dict_permissions()
 
         permission_names = request_args.get("permissions", request_args.get("data", None))
 
@@ -621,22 +721,25 @@ def user_permissions():
         if query_user.id == auth_user.id and Permission.admin().name not in permission_names:
             return abort_json(400, "Cannot revoke own admin permission.")
 
+        if query_user.id != auth_user.id and is_demo_institution_outsider(institution_id, query_user):
+            return abort_json(403, "Can't add an existing account to a demo institution.")
+
+        # check every name before deleting anything
+        perm_ids = []
+        for permission_name in permission_names:
+            permission = Permission.get(permission_name) if isinstance(permission_name, str) else None
+            if permission and permission.id not in perm_ids:
+                perm_ids.append(permission.id)
+            elif not permission:
+                return abort_json(400, "Unknown permission: {}.".format(permission_name))
+
+        # names are checked and de-duplicated above, so the insert can't fail on them after the delete
         command = "delete from jump_user_institution_permission where user_id=%s and institution_id=%s"
         with get_db_cursor() as cursor:
             cursor.execute(command, (query_user.id, institution_id,))
-        
-        perm_ids = []
-        for permission_name in permission_names:
-            permission = Permission.get(permission_name)
-            if permission:
-                perm_ids.append(permission.id)
-            else:
-                return abort_json(400, "Unknown permission: {}.".format(permission_name))
-
-        # this if block = don't run if role set to "unaffiliated", which drops permissions for the user_id
-        if perm_ids:
-            insert_values = [(user_id, institution_id, x,) for x in perm_ids]
-            with get_db_cursor() as cursor:
+            # no insert when the role is set to "unaffiliated", which drops permissions for the user
+            if perm_ids:
+                insert_values = [(query_user.id, institution_id, x,) for x in perm_ids]
                 qry = sql.SQL("INSERT INTO jump_user_institution_permission values %s")
                 execute_values(cursor, qry, insert_values)
 
@@ -1752,7 +1855,7 @@ def reset_password():
     if token is None:
         return abort_json(400, "Missing required parameter: token.")
 
-    if password is None:
+    if not password_is_usable(password):
         return abort_json(400, "Missing required parameter: password.")
 
     reset_request = password_reset.ResetRequest.query.get(token)

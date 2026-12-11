@@ -37,6 +37,19 @@ class User(db.Model):
             'consortia': self.permissions_list(is_consortium=True)
         }
 
+    def to_dict_for_institutions(self, institution_ids):
+        # someone else's account as an institution admin sees it: its id, the email the admin supplied,
+        # and its permissions on that admin's institutions only, without the name fields
+        keep = ('institution_id', 'permissions', 'institution_name', 'is_consortium', 'is_demo_institution')
+        entries = [{k: p[k] for k in keep} for p in self.permissions_list() if p['institution_id'] in institution_ids]
+        return {
+            'id': self.id,
+            'email': self.email,
+            'user_permissions': entries,
+            'institutions': [p for p in entries if not p['is_consortium']],
+            'consortia': [p for p in entries if p['is_consortium']],
+        }
+
     def permissions_list(self, is_consortium=None):
         dicts = self.to_dict_permissions()
         permission_dicts = sorted(
