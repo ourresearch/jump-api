@@ -1,140 +1,53 @@
-import time
+"""Works per journal per year, from the OpenAlex API, into jump_num_papers_oa (scheduled daily 03:00 UTC:
+`python num_papers.py --update --truncate --per_async_chunk=50`); common_data.py packs it for the app at 07:00 UTC.
+
+One API call per 100 journals, grouped by source and year (until Dec 2026: one call a journal, ~151K a day), paced
+and retried by openalex_fetch.py; a journal whose call fails keeps yesterday's rows, and the table is replaced in one
+transaction at the end (table_swap.py), keeping yesterday's table as jump_num_papers_oa_bak_yesterday (oxjob #3649).
+Years before 1900 are left out: a grouped answer stops at 200 years a journal, and the app reads 2014 on.
+
+    python num_papers.py --update
+    python num_papers.py --update --rehearse --limit 2000     # 2,000 journals, then roll back
+"""
 import argparse
-import re
-from datetime import datetime
-from dateutil.parser import parse
-import httpx
-import asyncio
 
-from app import db, OPENALEX_API_KEY
-from psycopg2 import sql
-from psycopg2.extras import execute_values
-from openalex import OpenalexDBRaw
+from openalex_fetch import get_grouped, resolve_ids
+from table_swap import add_run_args, check_run_args, fetch_and_replace, utc_now
 
-def make_chunks(lst, n):
-    for i in range(0, len(lst), n):
-        yield lst[i : i + n]
-
-# class Empty(object):
-#   pass
-# self = Empty()
-# self.__class__ = MakeNumPapers
-
-class NumPapers(db.Model):
-    __tablename__ = "jump_num_papers_oa"
-    updated = db.Column(db.DateTime)
-    venue_id = db.Column(db.Text)
-    issn_l = db.Column(db.Text, primary_key=True)
-    year = db.Column(db.Integer)
-    num_papers = db.Column(db.Integer)
-
-    def __repr__(self):
-        return "<{} {} ({})>".format(self.__class__.__name__, self.issn_l, self.venue_id)
-
-class MakeNumPapers:
-    def __init__(self, since_update_date=None, truncate=False, per_async_chunk=40):
-        self.truncate = truncate
-        self.api_url = "https://api.openalex.org/works?group_by=publication_year&filter=primary_location.source.id:{}&api_key=" + OPENALEX_API_KEY
-        self.table = NumPapers.__tablename__
-        self.load_openalex()
-        self.gather_papers(since_update_date, per_async_chunk)
-
-    def load_openalex(self):
-        self.openalex_data = OpenalexDBRaw.query.all()
-        for x in self.openalex_data:
-            x.venue_id = re.search("S.+", x.id)[0]
-            x.data = None
-        print(f"{len(self.openalex_data)} openalex_journals records found")
-
-    def gather_papers(self, since_update_date=None, per_async_chunk=40):
-        if since_update_date:
-            len_original = len(self.openalex_data)
-
-            from app import get_db_cursor
-            with get_db_cursor() as cursor:
-                cursor.execute(f"select distinct(issn_l) from {self.table} where updated <= '{since_update_date}'")
-                rows = cursor.fetchall()
-
-            not_update_issns = [w[0] for w in rows]
-            self.openalex_data = list(filter(lambda x: x.issn_l not in not_update_issns, self.openalex_data))
-            print(f"Since update date: {since_update_date} - limiting to {len(self.openalex_data)} ISSNs (of {len_original})")
-
-        self.openalex_data_chunks = list(make_chunks(self.openalex_data, per_async_chunk))
-
-        async def get_data(client, journal):
-            try:
-                r = await client.get(self.api_url.format(journal.venue_id), timeout = 10)
-                if r.status_code == 404:
-                    pass
-            except httpx.RequestError:
-                return None
-
-            try:
-                res = r.json()
-                self.set_data(journal, journal.venue_id, res['group_by'])
-            except:
-                print(f"http request error for: {journal.venue_id}")
-                pass
-
-        async def fetch_chunks(lst):
-            async with httpx.AsyncClient() as client:
-                tasks = []
-                for s in lst:
-                    tasks.append(asyncio.ensure_future(get_data(client, s)))
-
-                async_results = await asyncio.gather(*tasks)
-                return async_results
-
-        if self.truncate:
-            from app import get_db_cursor
-            with get_db_cursor() as cursor:
-                print(f"deleting all rows in {self.table}")
-                cursor.execute(f"truncate table {self.table}")
-
-        print(f"querying OpenAlex API and writing each chunk to {self.table}")
-        for i, item in enumerate(self.openalex_data_chunks):
-            asyncio.run(fetch_chunks(item))
-            self.write_to_db(item)
-            time.sleep(1)
-
-    def write_to_db(self, data):
-        cols = NumPapers.__table__.columns.keys()
-        all_rows = []
-        for d in data:
-            try:
-                updated = datetime.utcnow().isoformat()
-                rows = [(updated, d.venue_id, d.issn_l, w['key'], w['count']) for w in d.data]
-                all_rows.append(rows)
-            except:
-                pass
-        inputs = [w for sublist in all_rows for w in sublist]
-
-        from app import get_db_cursor
-
-        with get_db_cursor() as cursor:
-            qry = sql.SQL("INSERT INTO {table} ({cols}) VALUES %s").format(
-                table = sql.Identifier(self.table),
-                cols = sql.SQL(", ").join(map(sql.Identifier, cols)))
-            execute_values(cursor, qry, inputs, page_size=1000)
-
-    @staticmethod
-    def set_data(journal, venue_id, data):
-        journal.venue_id = venue_id
-        journal.data = data
+TABLE = "jump_num_papers_oa"
+COLUMNS = ["updated", "venue_id", "issn_l", "year", "num_papers"]
+# Floors for replacing the table (17 Dec 2026: 2,218,351 rows for 141,214 ISSN-Ls); also at least 80% of the live table.
+MIN_ROWS = 1800000
+MIN_ISSN_LS = 120000
+# Journals not fetched 3.5 h after the 03:00 UTC start keep yesterday's rows, before the 07:00 UTC pack.
+MAX_HOURS = 3.5
+RPS = 10  # requests/s; oa_tables 15 and date_last_doi 20 keep the three under the key's 50 if they ever overlap
+LIVE_KEYS_SQL = "select distinct trim(issn_l) from {table}"  # journals with data: re-asked if they come back empty
 
 
-# full refresh
-### heroku local:run python num_papers.py --update --truncate
-# just update since and do not truncate
-### heroku local:run python num_papers.py --update --since_update_date="2022-05-23 23:49:29.839859"
+async def fetch_batch(fetcher, batch):
+    """Rows for a batch of (issn_l, venue_id) journals, or None if a call failed."""
+    resolved = await resolve_ids(fetcher, [venue_id for _, venue_id in batch])
+    by_journal = resolved and await get_grouped(fetcher, resolved, "publication_year:>1899", "publication_year")
+    if by_journal is None:
+        return None
+    updated = utc_now()
+    return [(updated, venue_id, issn_l, int(year["key"]), year["count"])
+            for issn_l, venue_id in batch for year in by_journal[venue_id]]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--update", help="Update jump_num_papers_oa table", action="store_true", default=False,)
-    parser.add_argument("--since_update_date", help="Only work on ISSNs not updated since the date", default=None)
-    parser.add_argument("--truncate", help="Drop all rows in jump_num_papers_oa table before running?", action="store_true", default=False)
-    parser.add_argument("--per_async_chunk", help="Number of HTTP requests per async round", default=40)
-    parsed_args = parser.parse_args()
+    parser.add_argument("--update", help="Rebuild jump_num_papers_oa from OpenAlex", action="store_true", default=False)
+    parser.add_argument("--truncate", help="Accepted for the scheduler; every --update replaces the whole table",
+                        action="store_true", default=False)
+    parser.add_argument("--per_async_chunk", help="Accepted for the scheduler; unused")
+    add_run_args(parser)
+    args = parser.parse_args()
+    check_run_args(parser, args)
 
-    if parsed_args.update:
-        chk = int(parsed_args.per_async_chunk)
-        MakeNumPapers(parsed_args.since_update_date, parsed_args.truncate, chk)
+    if args.update:
+        fetch_and_replace("num_papers", TABLE, COLUMNS, fetch_batch, batch_size=100, max_hours=MAX_HOURS, rps=RPS,
+                          min_rows=MIN_ROWS, min_issn_ls=MIN_ISSN_LS, backup=TABLE + "_bak_yesterday",
+                          replace_backup=True, max_kept_days=3, live_keys_sql=LIVE_KEYS_SQL, row_key=lambda row: (row[2],), limit=args.limit,
+                          rehearse=args.rehearse)

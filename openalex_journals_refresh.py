@@ -20,7 +20,7 @@ Left as they were on purpose (#3636), each a change to customers' numbers that n
 - x_concepts: the API no longer returns it.
 
 shortcut: updates only; sources the table lacks (about 53K new since 2024) are not inserted, because every journal
-in the table also costs a daily last-DOI call and 8 weekly OA calls on Unsub's API key (#3636 follow-up).
+in the table also costs two daily calls and 2 weekly OA calls on Unsub's API key (#3636 follow-up).
 
 Run on its own:  python openalex_journals_refresh.py [--dry-run]
 Called by openalex.recompute_journal_metadata() before every recompute.

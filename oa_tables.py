@@ -1,49 +1,64 @@
-import os
-import time
+"""Weekly open-access counts per journal, from the OpenAlex API (scheduled Mondays 23:15 UTC:
+`python oa_tables.py --update --truncate --update_tables`).
+
+--update rebuilds jump_oa_all_vars: per journal, year (2010 on), OA status (gold, green, bronze, hybrid) and
+with_submitted (all works, or only works without an OA submitted version), the number of works. Two API calls per
+100 journals, grouped by source, year and OA status (until Dec 2026: 8 calls a journal, ~1.5M a week, a third
+answered 429 and dropped), paced and retried by openalex_fetch.py; a journal whose calls fail keeps last week's rows,
+and the table is replaced in one transaction at the end (table_swap.py), so a bad night leaves last week's data in
+place (oxjob #3649).
+--update_tables then rebuilds the four jump_oa_* tables common_data.py packs for the app (07:00 UTC daily), in one
+transaction, also keeping a dated copy of each.
+
+    python oa_tables.py --update --truncate --update_tables
+    python oa_tables.py --update --update_tables --rehearse --limit 2000     # 2,000 journals, then roll back
+"""
 import argparse
-import re
-import csv
-import tempfile
-import shortuuid
-from collections import defaultdict
-from datetime import datetime
-from dateutil.parser import parse
-import httpx
-import asyncio
+import datetime
 from statistics import mean
-from collections import defaultdict
-from psycopg2 import sql
-from psycopg2.extras import execute_values
-from sqlalchemy.sql import text
 
-from app import db, OPENALEX_API_KEY
-from app import get_db_cursor
-from app import s3_client
-from util import safe_commit
-from openalex import OpenalexDBRaw
+from openalex_fetch import get_grouped, resolve_ids
+from table_swap import (RowWriter, add_run_args, backup_table, check_run_args, copy_csv, fetch_and_replace,
+                        transaction, utc_now)
 
-def fetch_data_and_split(table):
-    with get_db_cursor() as cursor:
-        qry = sql.SQL("select * from {}").format(sql.Identifier(table))
-        cursor.execute(qry)
-        rows = cursor.fetchall()
+TABLE = "jump_oa_all_vars"
+COLUMNS = ["updated", "venue_id", "issn_l", "fresh_oa_status", "year_int", "count", "with_submitted"]
+OA_STATUSES = ["gold", "green", "bronze", "hybrid"]
+KNOWN_STATUSES = set(OA_STATUSES) | {"closed", "diamond"}  # an unknown one means the API changed: fail loudly
+FIRST_YEAR = 2010
+LAST_YEAR = datetime.datetime.utcnow().year  # once per run, so a run over New Year asks one range throughout
+RPS = 15  # requests/s; num_papers 10 and date_last_doi 20 keep the three under the key's 50 if they ever overlap
+# Floors for replacing jump_oa_all_vars (Dec 2026: 1,145,146 rows for 65,813 ISSN-Ls in a build that lost ~a third of
+# its calls; a complete build has more). replace_table also refuses anything under 80% of the live table.
+MIN_ROWS = 900000
+MIN_ISSN_LS = 55000
+# Journals not fetched 6.5 h after the 23:15 UTC start keep last week's rows, so the build is in place before
+# common_data.py packs it at 07:00 UTC.
+MAX_HOURS = 6.5
+# a journal's data, by variant: re-asked if a variant it had comes back empty
+LIVE_KEYS_SQL = "select distinct trim(issn_l), with_submitted from {table}"
 
-    import pandas as pd
-    df = pd.DataFrame([dict(w) for w in rows])
-    df.issn_l = [w.strip() for w in df.issn_l] # some have weird leading chars
-    grouped = df.groupby('issn_l')
-    issn_dict = defaultdict(list)
-    for name, group in grouped:
-        issn_dict[name] = group.to_dict(orient='records')
+BACKUP_DATE = datetime.datetime.utcnow().strftime('%Y_%m_%d')
 
-    return issn_dict
+DERIVED_COLUMNS = ["updated", "venue_id", "issn_l", "fresh_oa_status", "year_int", "count", "adjusted"]
+tables_with_bronze = {
+    "jump_oa_with_submitted_with_bronze": "with_submitted",
+    "jump_oa_no_submitted_with_bronze": "not with_submitted",
+}
+tables_no_bronze = {
+    "jump_oa_with_submitted_no_bronze": "jump_oa_with_submitted_with_bronze",
+    "jump_oa_no_submitted_no_bronze": "jump_oa_no_submitted_with_bronze",
+}
+
 
 def year_count(rws, year):
     return list(filter(lambda x: x['year_int'] == year, rws))[0]['count']
 
+
 def mean_of_two_years(year_1, year_2):
     val_mean = mean([year_1, year_2])
     return round(val_mean)
+
 
 def correct_2020(lst):
     """
@@ -77,270 +92,117 @@ def correct_2020(lst):
 
         if changed:
             subset_2020['adjusted'] = True
-            subset_2020['updated'] = datetime.utcnow()
+            subset_2020['updated'] = datetime.datetime.utcnow()
 
         fixed_data.append(subset_2020)
 
     fixed_dicts = [dict(w) for w in fixed_data if w]
     return fixed_dicts
 
-def make_params(venue, oa_status, submitted):
-    parts = [
-        f"primary_location.source.id:{venue}",
-        f"oa_status:{oa_status}",]
-    if submitted == "false":
-        parts.append("has_oa_submitted_version:false")
-    return ",".join(parts)
 
-tables_with_bronze = {
-    "jump_oa_with_submitted_with_bronze":
-        """
-        insert into jump_oa_with_submitted_with_bronze (updated, venue_id, issn_l, fresh_oa_status, year_int, count, adjusted) (
-            select sysdate,venue_id,issn_l,fresh_oa_status,year_int,count,'false' from jump_oa_all_vars
-            where with_submitted
-        )
-        """,
-    "jump_oa_no_submitted_with_bronze":
-        """
-        insert into jump_oa_no_submitted_with_bronze (updated, venue_id, issn_l, fresh_oa_status, year_int, count, adjusted) (
-            select sysdate,venue_id,issn_l,fresh_oa_status,year_int,count,'false' from jump_oa_all_vars
-            where not with_submitted
-        )
-        """,
-}
-
-tables_no_bronze = {
-    "jump_oa_with_submitted_no_bronze":
-        """
-        insert into jump_oa_with_submitted_no_bronze (select * from jump_oa_with_submitted_with_bronze where fresh_oa_status != 'bronze')
-        """,
-    "jump_oa_no_submitted_no_bronze":
-        """
-        insert into jump_oa_no_submitted_no_bronze (select * from jump_oa_no_submitted_with_bronze where fresh_oa_status != 'bronze')
-        """,
-}
-
-BACKUP_DATE = re.sub('-', '_', datetime.utcnow().strftime('%Y-%m-%d'))
-
-def backup_table(table):
-    with get_db_cursor() as cursor:
-        print(f"backing up table: {table}")
-        cursor.execute(f"create table {table}_{BACKUP_DATE} as (select * from {table})")
-
-def truncate_table(table):
-    with get_db_cursor() as cursor:
-        print(f"deleting all rows in table: {table}")
-        cursor.execute(f"truncate table {table}")
-
-def update_table(table, qry):
-    with get_db_cursor() as cursor:
-        print(f"updating table: {table}")
-        cursor.execute(qry)
-
-def make_chunks(lst, n):
-    for i in range(0, len(lst), n):
-        yield lst[i : i + n]
-
-# class Empty(object):
-#   pass
-# self = Empty()
-# self.__class__ = OpenAccessTables
-# since_update_date=None
-# truncate=False
-
-class OpenAccessTables:
-    def __init__(self, since_update_date=None, truncate=False):
-        self.truncate = truncate
-        self.api_url = f"https://api.openalex.org/works?group_by=publication_year&api_key={OPENALEX_API_KEY}&filter="
-        self.years = list(range(2010, datetime.now().year + 1))
-        self.oa_statuses = ['gold','green','bronze','hybrid',]
-        self.oa_submitted = ["none","false",]
-        self.table = "jump_oa_all_vars"
-        self.load_openalex()
-        self.make_tables(since_update_date)
-
-    def load_openalex(self):
-        self.openalex_data = OpenalexDBRaw.query.all()
-        for x in self.openalex_data:
-            x.source_id = re.search("S.+", x.id)[0]
-            x.data = {}
-            for oa_status in self.oa_statuses:
-                x.data[oa_status] = dict((el, None) for el in self.oa_submitted)
-        print(f"{len(self.openalex_data)} openalex_journals records found")
-
-    def make_tables(self, since_update_date=None):
-        self.chunks = list(make_chunks(self.openalex_data, 12))
-
-        if since_update_date:
-            len_original = len(self.openalex_data)
-
-            from app import get_db_cursor
-            with get_db_cursor() as cursor:
-                cursor.execute(f"select distinct(issn_l) from {self.table} where updated <= '{since_update_date}'")
-                rows = cursor.fetchall()
-
-            not_update_issns = [w[0] for w in rows]
-            self.openalex_data = list(filter(lambda x: x.issn_l not in not_update_issns, self.openalex_data))
-            print(f"Since update date: {since_update_date} - limiting to {len(self.openalex_data)} ISSNs (of {len_original})")
-
-        async def get_data(client, journal, oa_status, submitted):
-            try:
-                url = self.api_url + make_params(journal.source_id, oa_status, submitted)
-                # r = httpx.get(url)
-                r = await client.get(url, timeout = 10)
-                if r.status_code == 404:
-                    pass
-            except httpx.RequestError:
-                return None
-
-            try:
-                res = r.json()
-                [w.pop('key_display_name') for w in res['group_by']]
-                res['group_by'] = list(filter(lambda x: int(x['key']) in self.years, res['group_by']))
-                self.set_data(journal, oa_status, submitted, res['group_by'])
-            except:
-                print(f"http request error for: {journal.issn_l}")
-                pass
-
-        async def fetch_many(lst):
-            async with httpx.AsyncClient() as client:
-                tasks = []
-                for s in lst:
-                    for oa_status in self.oa_statuses:
-                        for submitted in self.oa_submitted:
-                            tasks.append(asyncio.ensure_future(get_data(client, s, oa_status, submitted)))
-
-                async_results = await asyncio.gather(*tasks)
-                return async_results
-
-        if self.truncate:
-            from app import get_db_cursor
-            ymd = re.sub("-", "_", datetime.utcnow().strftime("%Y-%m-%d"))
-            with get_db_cursor() as cursor:
-                print(f"backing up {self.table}")
-                cursor.execute(f"create table {self.table}_backup_{ymd} as (select * from {self.table})")
-                print(f"deleting all rows in {self.table}")
-                cursor.execute(f"truncate table {self.table}")
-
-        print(f"querying OpenAlex API and writing each chunk to {self.table}")
-        for i, item in enumerate(self.chunks):
-            asyncio.run(fetch_many(item))
-            self.write_to_db(item)
-            time.sleep(1)
-
-    def write_to_db(self, dat):
-        cols = ['updated','venue_id','issn_l','fresh_oa_status','year_int','count','with_submitted',]
-        all_rows = []
-        updated = datetime.utcnow().isoformat()
-        try:
-            for j in dat:
-                for oa_status in j.data.keys():
-                    for key, value in j.data[oa_status].items():
-                        if value:
-                            for years in value:
-                                all_rows.append((updated, j.source_id, j.issn_l, oa_status,
-                                    int(years['key']), years['count'], False if key == "false" else True))
-        except:
-            pass
-
-        from app import get_db_cursor
-
-        with get_db_cursor() as cursor:
-            qry = sql.SQL("INSERT INTO {table} ({cols}) VALUES %s").format(
-                table = sql.Identifier(self.table),
-                cols = sql.SQL(", ").join(map(sql.Identifier, cols)))
-            execute_values(cursor, qry, all_rows, page_size=1000)
-
-    @staticmethod
-    def set_data(journal, oa_status, submitted, data):
-        journal.data[oa_status][submitted] = data
+async def fetch_batch(fetcher, batch):
+    """Rows for a batch of (issn_l, venue_id) journals, or None if a call failed or the answers disagree."""
+    resolved = await resolve_ids(fetcher, [venue_id for _, venue_id in batch])
+    if resolved is None:
+        return None
+    filters = "publication_year:{}-{}".format(FIRST_YEAR, LAST_YEAR)
+    counts = {}  # (venue_id, year, status, with_submitted) -> works
+    for with_submitted, extra in ((True, ""), (False, ",has_oa_submitted_version:false")):
+        by_journal = await get_grouped(fetcher, resolved, filters + extra, "publication_year,oa_status")
+        if by_journal is None:
+            return None
+        for venue_id, years in by_journal.items():
+            for year in years:
+                for status in year["groups"]:
+                    if status["key"] not in KNOWN_STATUSES:
+                        fetcher.stats["errors: unknown OA status " + status["key"]] += 1
+                        return None
+                    counts[(venue_id, int(year["key"]), status["key"], with_submitted)] = status["count"]
+    for (venue_id, year, status, with_submitted), n in counts.items():
+        if not with_submitted and n > counts.get((venue_id, year, status, True), 0):
+            fetcher.stats["errors: works without a submitted version outnumber all works"] += 1
+            return None
+    updated = utc_now()
+    return [(updated, venue_id, issn_l, status, year, n, with_submitted)
+            for issn_l, venue_id in batch
+            for (v, year, status, with_submitted), n in counts.items()
+            if v == venue_id and status in OA_STATUSES and n]
 
 
-# heroku local:run python oa_tables.py --update
-# heroku local:run python oa_tables.py --update --truncate
-# heroku local:run python oa_tables.py --update --truncate --update_tables
-# just update tables: heroku local:run python oa_tables.py --update_tables
-# heroku local:run python oa_tables.py --update --since_update_date="2022-05-23 23:49:29.839859"
+def corrected_2020_rows(cur, table):
+    """The 2020 rows of `table`, corrected by correct_2020() (which reads only 2019-2021)."""
+    cur.execute("select {} from {} where year_int between 2019 and 2021".format(", ".join(DERIVED_COLUMNS), table))
+    by_issn_l = {}
+    for row in cur.fetchall():
+        record = dict(zip(DERIVED_COLUMNS, row))
+        by_issn_l.setdefault(record["issn_l"].strip(), []).append(record)
+    out = []
+    for issn_l, records in by_issn_l.items():
+        for record in correct_2020(records):
+            if record["count"] is not None:
+                record["issn_l"] = issn_l
+                out.append(tuple(record[c] for c in DERIVED_COLUMNS))
+    return out
+
+
+def rebuild_derived(cur, floors=True):
+    """Rebuild the four tables common_data.py reads from jump_oa_all_vars, inside the caller's transaction (so readers
+    never see them empty or half built, and any error leaves them as they were), keeping a dated copy of each."""
+    columns = ", ".join(DERIVED_COLUMNS)
+    for table in list(tables_with_bronze) + list(tables_no_bronze):
+        backup_table(cur, table, "{}_{}".format(table, BACKUP_DATE))
+    for table, where in tables_with_bronze.items():
+        cur.execute("select count(*) from {}".format(table))
+        before = cur.fetchone()[0]
+        cur.execute("delete from {}".format(table))
+        cur.execute("""insert into {} ({}) select sysdate, venue_id, issn_l, fresh_oa_status, year_int, count,
+                       false from {} where {}""".format(table, columns, TABLE, where))
+        inserted = cur.rowcount
+        rows = corrected_2020_rows(cur, table)
+        cur.execute("delete from {} where year_int = 2020".format(table))
+        with RowWriter() as out:
+            out.writerows(rows)
+            out.close()
+            copy_csv(cur, table, DERIVED_COLUMNS, out.path)
+        _check_rows(cur, table, before, floors, "{:,} inserted, {:,} corrected 2020 rows".format(inserted, len(rows)))
+    for table, source in tables_no_bronze.items():
+        cur.execute("select count(*) from {}".format(table))
+        before = cur.fetchone()[0]
+        cur.execute("delete from {}".format(table))
+        cur.execute("insert into {0} ({1}) select {1} from {2} where fresh_oa_status != 'bronze'".format(
+            table, columns, source))
+        _check_rows(cur, table, before, floors, "")
+
+
+def _check_rows(cur, table, before, floors, note):
+    cur.execute("select count(*) from {}".format(table))
+    after = cur.fetchone()[0]
+    print("{}: {:,} rows (before {:,}) {}".format(table, after, before, note), flush=True)
+    if floors and after < 0.8 * before:
+        raise RuntimeError("{}: {:,} rows, under 80% of the {:,} before; nothing changed".format(table, after, before))
+
+
+def update_derived_tables(rehearse=False):
+    with transaction(rehearse) as cur:
+        rebuild_derived(cur)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--update", help="Update jump_oa_all_vars table from OpenAlex", action="store_true", default=False)
-    parser.add_argument("--since_update_date", help="Only work on ISSNs not updated since the date", default=None)
-    parser.add_argument("--truncate", help="Drop all rows in jump_oa_all_vars table before running?", action="store_true", default=False)
-    parser.add_argument("--update_tables", help="Update jump_oa_* tables after jump_oa_all_vars updated?", action="store_true", default=False)
-    parsed_args = parser.parse_args()
+    parser.add_argument("--update", help="Rebuild jump_oa_all_vars from OpenAlex", action="store_true", default=False)
+    parser.add_argument("--truncate", help="Accepted for the scheduler; every --update replaces the whole table",
+                        action="store_true", default=False)
+    parser.add_argument("--update_tables", help="Rebuild the jump_oa_* tables from jump_oa_all_vars",
+                        action="store_true", default=False)
+    add_run_args(parser)
+    args = parser.parse_args()
+    check_run_args(parser, args)
 
-    if parsed_args.update:
-        OpenAccessTables(parsed_args.since_update_date, parsed_args.truncate)
-
-    if parsed_args.update_tables:
-        from app import get_db_cursor
-        for table in tables_with_bronze.keys():
-            backup_table(table)
-            truncate_table(table)
-        for table in tables_no_bronze.keys():
-            backup_table(table)
-            truncate_table(table)
-
-        # make tables_with_bronze tables
-        print("making with_bronze tables")
-        from app import get_db_cursor
-        for table, qry in tables_with_bronze.items():
-            update_table(table, qry)
-
-        # correct year 2020 data in tables_with_bronze tables
-        print("correcting 2020 year data in with_bronze tables")
-        for table, qry in tables_with_bronze.items():
-            print(f"table: {table}")
-            data = fetch_data_and_split(table)
-            to_update = []
-            for issn, lst in data.items():
-                out = correct_2020(lst)
-                if out:
-                    to_update.extend(out)
-
-            # drop rows with count=None
-            to_update = [row for row in to_update if row['count'] is not None]
-
-            # delete all 2020 rows
-            with get_db_cursor() as cursor:
-                qry = sql.SQL("delete from {} where year_int = 2020").format(sql.Identifier(table))
-                cursor.execute(qry)
-
-            # redshift copy
-            fields = list(to_update[0].keys())
-            csv_filename = tempfile.mkstemp()[1]
-            num_rows = 0
-            with open(csv_filename, "w", encoding="utf-8") as file:
-                writer = csv.DictWriter(file, delimiter=",", fieldnames=fields)
-                for row in to_update:
-                    num_rows += 1
-                    writer.writerow(row)
-
-            bucket_name = "jump-redshift-staging"
-            object_name = "{}_{}_{}".format(table, "inserts", shortuuid.uuid())
-            s3_client.upload_file(csv_filename, bucket_name, object_name)
-            s3_object = "s3://{}/{}".format(bucket_name, object_name)
-
-            copy_cmd = text("""
-                copy {table} ({fields}) from '{s3_object}'
-                credentials :creds format as csv
-                timeformat 'auto';
-            """.format(
-                table=table,
-                fields=", ".join(fields),
-                s3_object=s3_object,
-            ))
-
-            aws_creds = "aws_access_key_id={aws_key};aws_secret_access_key={aws_secret}".format(
-                aws_key=os.getenv("AWS_ACCESS_KEY_ID"),
-                aws_secret=os.getenv("AWS_SECRET_ACCESS_KEY")
-            )
-            print((copy_cmd.bindparams(creds=aws_creds)))
-            safe_commit(db)
-            db.session.execute(copy_cmd.bindparams(creds=aws_creds))
-            safe_commit(db)
-
-        # make tables_no_bronze tables
-        print("making no_bronze tables")
-        for table, qry in tables_no_bronze.items():
-            update_table(table, qry)
+    if args.update:  # with --update_tables, the derived tables are rebuilt in the same transaction
+        fetch_and_replace("oa_tables", TABLE, COLUMNS, fetch_batch, batch_size=100, max_hours=MAX_HOURS, rps=RPS,
+                          min_rows=MIN_ROWS, min_issn_ls=MIN_ISSN_LS, backup="{}_backup_{}".format(TABLE, BACKUP_DATE),
+                          replace_backup=False, max_kept_days=15, live_keys_sql=LIVE_KEYS_SQL, row_key=lambda row: (row[2], row[6]), limit=args.limit,
+                          rehearse=args.rehearse,
+                          after=(lambda cur: rebuild_derived(cur, floors=not args.limit)) if args.update_tables else None)
+    elif args.update_tables:
+        update_derived_tables(args.rehearse)
