@@ -300,6 +300,24 @@ def this_year_ish():
 	return year
 
 def recompute_journal_metadata():
+	# Refresh openalex_journals from the API first (#3636): the flag below reads its counts_by_year, which
+	# nothing else keeps current. A failed refresh is reported and the recompute goes on with the table as it is.
+	# The module-level load at the bottom of this file left a read transaction open on db.session; close it before
+	# the ~10 min refresh, and read afterwards on fresh connections, or Redshift would show the pre-refresh snapshot.
+	try:
+		db.session.remove()
+	except Exception as e:
+		print(f"closing the import-time session failed: {e!r}")
+	try:
+		from openalex_journals_refresh import refresh_openalex_journals
+		refresh_openalex_journals()
+	except Exception as e:
+		import sentry_sdk
+		sentry_sdk.capture_exception(e)
+		print(f"openalex_journals refresh failed, recomputing from the table as it stands: {e!r}")
+
+	db.engine.dispose()
+
 	journals_raw = OpenalexDBRaw.query.all()
 	print(f"retrieved {len(journals_raw)} records from openalex_journals")
 	last_dois = OpenalexDateLastDOI.query.all()
@@ -310,39 +328,21 @@ def recompute_journal_metadata():
 	for x in last_dois:
 		last_dois_dict[x.issn_l] = x
 
-	print("making backups and getting tables ready to run")
-	with get_db_cursor() as cursor:
-		cursor.execute("drop table openalex_computed_bak_yesterday;")
+	from institution_metrics import transaction
+	print("making backups")
+	with transaction() as cursor:
+		cursor.execute("drop table if exists openalex_computed_bak_yesterday;")
 		cursor.execute("create table openalex_computed_bak_yesterday as (select * from openalex_computed);")
-		cursor.execute("drop table openalex_concepts_bak_yesterday;")
+		cursor.execute("drop table if exists openalex_concepts_bak_yesterday;")
 		cursor.execute("create table openalex_concepts_bak_yesterday as (select * from openalex_concepts);")
-
-	# do it as its own to force commit
-	with get_db_cursor() as cursor:
-		cursor.execute("delete from openalex_computed")
-		cursor.execute("delete from openalex_concepts")
-	print("tables ready for insertion")
 
 	new_computed_journals = []
 	for journal_raw in journals_raw:
 		new_journal_metadata = JournalMetadata(journal_raw)
 		if new_journal_metadata.issns:
 			new_computed_journals.append(new_journal_metadata)
-
-	print("now commiting to openalex_computed")
-	start_time = time()
 	insert_values = [j.get_insert_list() for j in new_computed_journals]
 	cols = JournalMetadata.get_insert_column_names()
-
-	with get_db_cursor() as cursor:
-		qry = sql.SQL("INSERT INTO openalex_computed ({}) VALUES %s").format(
-			sql.SQL(', ').join(map(sql.Identifier, cols)))
-		execute_values(cursor, qry, insert_values, page_size=1000)
-
-	print("now refreshing openalex_computed_flat view")
-	with get_db_cursor() as cursor:
-		cursor.execute("refresh materialized view openalex_computed_flat;")
-		cursor.execute("analyze openalex_computed;")
 
 	new_computed_concepts = []
 	for journal_raw in journals_raw:
@@ -354,14 +354,42 @@ def recompute_journal_metadata():
 	for index, x in enumerate(concept_insert_values_tmp):
 		if x:
 			concept_insert_values.extend(x)
-	
 	concept_cols = JournalConcepts.get_insert_column_names()
 
-	print("now commiting to openalex_concepts")
-	with get_db_cursor() as cursor:
-		qry = sql.SQL("INSERT INTO openalex_concepts ({}) VALUES %s").format(
-			sql.SQL(', ').join(map(sql.Identifier, concept_cols)))
-		execute_values(cursor, qry, concept_insert_values, page_size=1000)
+	# Replace both tables in one transaction, on a connection that raises (get_db_cursor is autocommit and swallows
+	# errors): scenarios keep reading yesterday's rows until the commit, and any failure leaves them in place (#3636).
+	new_publishing = sum(1 for j in new_computed_journals if j.is_currently_publishing)
+	del journals_raw, last_dois, new_computed_journals, new_computed_concepts, concept_insert_values_tmp
+	db.session.remove()  # drops the ORM rows from the identity map and ends the read transaction
+	print("now replacing openalex_computed and openalex_concepts")
+	start_time = time()
+	with transaction() as cursor:
+		# the incident had every row present and the flag wrong: refuse a build that flags far more journals
+		cursor.execute("select count(*) from openalex_computed where is_currently_publishing")
+		old_publishing = cursor.fetchone()[0]
+		if new_publishing < 0.9 * old_publishing:
+			raise RuntimeError(f"only {new_publishing} journals currently publishing (now {old_publishing})")
+		for table, table_cols, values, floor, page_size in (
+				("openalex_computed", cols, insert_values, 0.95, 1000),
+				("openalex_concepts", concept_cols, concept_insert_values, 0.9, 10000)):
+			cursor.execute(f"select count(*) from {table}")
+			old_count = cursor.fetchone()[0]
+			if len(values) < floor * old_count:
+				raise RuntimeError(f"{table}: only {len(values)} new rows (now {old_count})")
+			cursor.execute(f"delete from {table}")
+			qry = sql.SQL("INSERT INTO {} ({}) VALUES %s").format(
+				sql.Identifier(table), sql.SQL(', ').join(map(sql.Identifier, table_cols)))
+			execute_values(cursor, qry, values, page_size=page_size)
+			cursor.execute(f"select count(*) from {table}")
+			written = cursor.fetchone()[0]
+			if written != len(values):
+				raise RuntimeError(f"{table} got {written} of {len(values)} rows")
+
+	print("now refreshing openalex_computed_flat view")
+	with transaction() as cursor:
+		cursor.connection.autocommit = True  # as before: these ran outside a transaction block
+		cursor.execute("refresh materialized view openalex_computed_flat;")
+		cursor.execute("analyze openalex_computed;")
 
 	# print("adding sort key (issn_l) to openalex_concepts")
 	# with get_db_cursor() as cursor:
