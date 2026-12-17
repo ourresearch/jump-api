@@ -28,10 +28,10 @@ KNOWN_STATUSES = set(OA_STATUSES) | {"closed", "diamond"}  # an unknown one mean
 FIRST_YEAR = 2010
 LAST_YEAR = datetime.datetime.utcnow().year  # once per run, so a run over New Year asks one range throughout
 RPS = 15  # requests/s; num_papers 10 and date_last_doi 20 keep the three under the key's 50 if they ever overlap
-# Floors for replacing jump_oa_all_vars (Dec 2026: 1,145,146 rows for 65,813 ISSN-Ls in a build that lost ~a third of
-# its calls; a complete build has more). replace_table also refuses anything under 80% of the live table.
-MIN_ROWS = 900000
-MIN_ISSN_LS = 55000
+# Floors for replacing jump_oa_all_vars: ~85% of the first complete build (17 Dec 2026: 1,874,704 rows for 81,299
+# ISSN-Ls; the old builds, which dropped failed calls, had 1.1M for 66K). Also at least 80% of the live table.
+MIN_ROWS = 1600000
+MIN_ISSN_LS = 70000
 # Journals not fetched 6.5 h after the 23:15 UTC start keep last week's rows, so the build is in place before
 # common_data.py packs it at 07:00 UTC.
 MAX_HOURS = 6.5
