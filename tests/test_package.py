@@ -105,3 +105,20 @@ def test_get_custom_prices():
     # package w/ custom prices
     out = get_custom_prices(package_small.package_id)
     assert len(out) > 0
+
+
+def test_journal_metadata_flat_own_issn_l_wins():
+    # A journal's own ISSN-L resolves to its own row even when another row's stale ISSN list also names it,
+    # in either row order (#3636). A shared secondary ISSN is left to the data.
+    from types import SimpleNamespace
+    cerd = SimpleNamespace(issn_l="0263-8762", issns=["0263-8762", "1744-3563"])
+    psep = SimpleNamespace(issn_l="0957-5820", issns=["0957-5820", "0263-8762", "1744-3563", "1744-3598", "1876-4800"])
+    stub = SimpleNamespace(issn_l="1111-1111", issns=["2222-2222"])  # own ISSN-L missing from its own list
+    for rows in ([cerd, psep, stub], [stub, psep, cerd]):
+        p = Package()
+        p.__dict__["journal_metadata"] = {r.issn_l: r for r in rows}
+        assert p.get_journal_metadata("0263-8762") is cerd
+        assert p.get_journal_metadata("0957-5820") is psep
+        assert p.get_journal_metadata("1744-3598") is psep
+        assert p.get_journal_metadata("2222-2222") is stub
+        assert p.get_journal_metadata("1111-1111").__class__.__name__ == "MissingJournalMetadata"
