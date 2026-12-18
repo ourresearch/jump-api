@@ -94,6 +94,10 @@ class Package(db.Model):
         for issn_l, x in self.journal_metadata.items():
             for issn in x.issns:
                 jmf[issn] = x
+        # A journal's own ISSN-L always resolves to its own row, even when another row's stale ISSN list also
+        # names it (Process Safety and Environmental Protection kept Chemical Engineering Research and Design's
+        # ISSNs after OpenAlex split them; oxjob #3636).
+        jmf.update(self.journal_metadata)
         return jmf
 
     def get_journal_metadata(self, issn):

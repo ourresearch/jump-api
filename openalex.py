@@ -408,6 +408,7 @@ all_journal_metadata_flat = {}
 for issn_l, journal_metadata in all_journal_metadata.items():
     for issn in journal_metadata.issns:
         all_journal_metadata_flat[issn] = journal_metadata
+all_journal_metadata_flat.update(all_journal_metadata)  # own ISSN-L wins over another row's stale ISSN list (#3636)
 
 # load issns from openalex_computed_flat
 with get_db_cursor() as cursor:
